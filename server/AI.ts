@@ -1,12 +1,13 @@
 import 'dotenv/config';
 
 import https from 'https';
-import { systemLogsStore, engineStatesStore } from './src/store/engineStore';
+import express from 'express';
 import { IncomingMessage } from 'http';
 import ccxt from 'ccxt';
 import mongoose from 'mongoose';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
+import { systemLogsStore, engineStatesStore } from './src/store/engineStore';
 import { isOriginAllowed } from './src/config/cors';
 
 import { CONFIG } from './src/config';
@@ -15,6 +16,11 @@ import { createInitialPositionState, processActivePosition, executeSell } from '
 import { ExtendedPositionState } from './src/tradeManager';
 import { decrypt } from './src/utils/crypto.utils';
 import User from './src/models/User';
+
+interface UserRegimeState {
+  isEngine1Active: boolean;
+  hasEngine1SyncedOnce: boolean;
+}
 
 // Diagnostics
 console.log("===[ ENV DIAGNOSTICS ]===");
@@ -28,7 +34,14 @@ mongoose.connect(MONGODB_URI)
   .catch((err) => console.error('❌ [Database] Connection error:', err.message));
 
 const PORT = Number(process.env.PORT) || 3001;
-const httpServer = createServer();
+const app = express();
+app.use(express.json());
+
+app.get('/health', (_req, res) => {
+  res.status(200).json({ status: 'ok' });
+});
+
+const httpServer = createServer(app);
 
 const io = new Server(httpServer, {
   cors: {
@@ -90,9 +103,25 @@ httpServer.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 [Server] Express & Socket.IO server active on http://0.0.0.0:${PORT}`);
 });
 
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 function startSelfPinger() {
   setInterval(() => {
-    if (CONFIG.RENDER_URL.includes('your-app-name')) return;
+    if (!CONFIG.RENDER_URL || CONFIG.RENDER_URL.includes('your-app-name')) return;
     console.log(`[Pinger] Firing self-ping...`);
     https.get(CONFIG.RENDER_URL, (res: IncomingMessage) => {
       console.log(`[Pinger] Response status: ${res.statusCode}`);
@@ -158,17 +187,17 @@ async function runTradingEngine(
   engineName: string,
   exchange: any,
   assetPool: string[],
-  marginAllocationRatio: number
+  marginAllocationRatio: number,
+  regimeState: UserRegimeState,
+  signal?: AbortSignal
 ) {
   let currentAssetIndex = 0;
   let peakAvailableUSDT = 0;
-  let isGlobalMarketBullish = false;
-
   let position: ExtendedPositionState = createInitialPositionState();
 
   console.log(`🚀 [User ${userId} - ${engineName}] Engine Initialized across pool: ${assetPool.join(', ')}`);
 
-  while (true) {
+  while (!signal?.aborted) {
     try {
       const isKillSwitchActive = await checkKillSwitchFromDB();
       if (isKillSwitchActive) {
@@ -177,22 +206,27 @@ async function runTradingEngine(
             const ticker = await exchange.fetchTicker(position.activeAsset);
             await executeSell(exchange, position.activeAsset, position.tradeAmountUnits, ticker.last, 'API_KILL_SWITCH');
             position = createInitialPositionState();
+            if (engineName === 'ENGINE_1') {
+              regimeState.isEngine1Active = false;
+            }
           } catch (e: any) {
             console.error(`❌ Kill switch liquidation error for user ${userId}: ${e.message}`);
           }
         }
-        await new Promise(resolve => setTimeout(resolve, 5000));
+        await sleepWithAbort(5000, signal);
         continue;
       }
-    
+
       if (!position.isHoldingPosition && !CONFIG.DRY_RUN) {
         const syncedPosition = await syncOpenExchangePosition(exchange, assetPool);
         if (syncedPosition) {
           position = syncedPosition;
-          if (engineName === 'ENGINE_1') {
-            isGlobalMarketBullish = true;
-          }
         }
+      }
+
+      if (engineName === 'ENGINE_1') {
+        regimeState.isEngine1Active = position.isHoldingPosition;
+        regimeState.hasEngine1SyncedOnce = true;
       }
 
       const activeAsset = position.isHoldingPosition ? position.activeAsset : assetPool[currentAssetIndex];
@@ -200,26 +234,30 @@ async function runTradingEngine(
       const ticker = await exchange.fetchTicker(activeAsset);
       const currentPrice = ticker.last as number;
 
+      const followersAllowedToTrade = regimeState.isEngine1Active;
       emitEngineState(`${userId}_${engineName}`, {
         currentAsset: activeAsset,
         currentPrice: currentPrice,
         pnlPercentage: position.isHoldingPosition ? calculateLivePnL(position, currentPrice) : 0,
-        status: position.isHoldingPosition ? 'IN_POSITION' : (isGlobalMarketBullish || engineName === 'ENGINE_1' ? 'BUYING' : 'STANDBY')
+        status: position.isHoldingPosition
+          ? 'IN_POSITION'
+          : (followersAllowedToTrade || engineName === 'ENGINE_1' ? 'BUYING' : 'STANDBY')
       });
 
       if (position.isHoldingPosition) {
-        if (engineName !== 'ENGINE_1' && !isGlobalMarketBullish) {
+        if (engineName !== 'ENGINE_1' && regimeState.hasEngine1SyncedOnce && !regimeState.isEngine1Active) {
           const soldSuccessfully = await executeSell(
-            exchange, 
-            position.activeAsset, 
-            position.tradeAmountUnits, 
-            currentPrice, 
+            exchange,
+            position.activeAsset,
+            position.tradeAmountUnits,
+            currentPrice,
             'ENGINE_1_COLLAPSE_EMERGENCY_SELL'
           );
 
           if (soldSuccessfully) {
             position = createInitialPositionState();
             position.lastExitReason = 'ENGINE_1_COLLAPSE_EMERGENCY_SELL';
+            await sleepWithAbort(CONFIG.POLL_INTERVAL_MS, signal);
             continue;
           }
         }
@@ -235,13 +273,12 @@ async function runTradingEngine(
           }
 
           if (engineName === 'ENGINE_1') {
-            isGlobalMarketBullish = false;
+            regimeState.isEngine1Active = false;
           }
         }
-
       } else {
-        if (engineName !== 'ENGINE_1' && !isGlobalMarketBullish) {
-          await new Promise(resolve => setTimeout(resolve, CONFIG.POLL_INTERVAL_MS));
+        if (engineName !== 'ENGINE_1' && (!regimeState.hasEngine1SyncedOnce || !regimeState.isEngine1Active)) {
+          await sleepWithAbort(CONFIG.POLL_INTERVAL_MS, signal);
           continue;
         }
 
@@ -263,20 +300,20 @@ async function runTradingEngine(
         const dynamicMargin = effectiveCapitalBase * marginAllocationRatio;
 
         if (dynamicMargin < 1) {
-          await new Promise(resolve => setTimeout(resolve, CONFIG.POLL_INTERVAL_MS));
+          await sleepWithAbort(CONFIG.POLL_INTERVAL_MS, signal);
           continue;
         }
 
         let rawTradeAmount = calculateDynamicAmount(
-          exchange, 
-          activeAsset, 
-          currentPrice, 
-          dynamicMargin, 
+          exchange,
+          activeAsset,
+          currentPrice,
+          dynamicMargin,
           CONFIG.LEVERAGE_LIMIT
         );
 
         if (rawTradeAmount <= 0) {
-          await new Promise(resolve => setTimeout(resolve, CONFIG.POLL_INTERVAL_MS));
+          await sleepWithAbort(CONFIG.POLL_INTERVAL_MS, signal);
           continue;
         }
 
@@ -316,40 +353,39 @@ async function runTradingEngine(
           };
 
           if (engineName === 'ENGINE_1') {
-            isGlobalMarketBullish = true;
+            regimeState.isEngine1Active = true;
           }
         }
       }
     } catch (networkError: any) {
-      console.warn(`[User ${userId} - ${engineName} Network Warning] ${networkError.message}`);
+      if (!signal?.aborted) {
+        console.warn(`[User ${userId} - ${engineName} Network Warning] ${networkError.message}`);
+      }
     }
 
-    await new Promise(resolve => setTimeout(resolve, CONFIG.POLL_INTERVAL_MS));
+    await sleepWithAbort(CONFIG.POLL_INTERVAL_MS, signal);
   }
+
+  console.log(`🛑 [User ${userId} - ${engineName}] Engine stopped cleanly.`);
 }
 
 // ==========================================
 // MASTER MULTI-USER WORKER LAUNCHER
 // ==========================================
-const activeUserWorkers = new Set<string>();
-
 async function startMultiUserTradingSystem() {
   console.log("╔════════════════════════════════════════════════════════╗");
   console.log("║         WEEX MULTI-USER AI ENGINE WORKER ACTIVE        ║");
   console.log("╚════════════════════════════════════════════════════════╝");
 
   startSelfPinger();
-  
-  // Keep track of active worker threads globally so we can kill them if turned off
+
   const activeUserWorkers = new Map<string, AbortController>();
 
-  // Inside your continuous discovery `while (true)` loop:
   while (true) {
     try {
-      // 1. Fetch ALL users who have keys saved
-      const registeredUsers = await User.find({ 
-        weexApiKey: { $ne: null }, 
-        weexSecretKey: { $ne: null } 
+      const registeredUsers = await User.find({
+        weexApiKey: { $ne: null },
+        weexSecretKey: { $ne: null }
       });
 
       const activeUserIds = new Set<string>();
@@ -357,20 +393,17 @@ async function startMultiUserTradingSystem() {
       for (const user of registeredUsers) {
         const userIdStr = user._id.toString();
 
-        // Check if user wants the bot active AND has keys
         if (user.isBotActive) {
           activeUserIds.add(userIdStr);
 
-          // If their worker isn't running yet, spin it up!
           if (!activeUserWorkers.has(userIdStr)) {
             const abortController = new AbortController();
             activeUserWorkers.set(userIdStr, abortController);
 
-            // Spin up asynchronously
             (async () => {
               try {
                 console.log(`🔑 [Multi-User Engine] Starting bot for user: ${userIdStr}`);
-                
+
                 const decryptedSecret = decrypt(user.weexSecretKey);
                 const decryptedPassphrase = user.weexPassphrase ? decrypt(user.weexPassphrase) : undefined;
 
@@ -396,47 +429,56 @@ async function startMultiUserTradingSystem() {
                 );
 
                 for (const asset of allAssets) {
+                  if (abortController.signal.aborted) break;
                   try {
                     await userExchange.setLeverage(CONFIG.LEVERAGE_LIMIT, asset);
-                  } catch (err: any) {
+                  } catch (_err: any) {
                     // Skip if leverage setup fails for a specific asset
                   }
                 }
 
-                // Run engines concurrently for this user
-                await Promise.all([
-                  runTradingEngine(userIdStr, "ENGINE_1", userExchange, CONFIG.ENGINE_ONE, 0.20),
-                  runTradingEngine(userIdStr, "ENGINE_2", userExchange, CONFIG.ENGINE_TWO, 0.10),
-                  runTradingEngine(userIdStr, "ENGINE_3", userExchange, CONFIG.ENGINE_THREE, 0.10),
-                  runTradingEngine(userIdStr, "ENGINE_4", userExchange, CONFIG.ENGINE_FOUR, 0.10),
-                  runTradingEngine(userIdStr, "ENGINE_5", userExchange, CONFIG.ENGINE_FIVE, 0.10)
-                ]);
+                if (abortController.signal.aborted) return;
 
+                const regimeState: UserRegimeState = {
+                  isEngine1Active: false,
+                  hasEngine1SyncedOnce: false,
+                };
+
+                await Promise.all([
+                  runTradingEngine(userIdStr, "ENGINE_1", userExchange, CONFIG.ENGINE_ONE, 0.20, regimeState, abortController.signal),
+                  runTradingEngine(userIdStr, "ENGINE_2", userExchange, CONFIG.ENGINE_TWO, 0.10, regimeState, abortController.signal),
+                  runTradingEngine(userIdStr, "ENGINE_3", userExchange, CONFIG.ENGINE_THREE, 0.10, regimeState, abortController.signal),
+                  runTradingEngine(userIdStr, "ENGINE_4", userExchange, CONFIG.ENGINE_FOUR, 0.10, regimeState, abortController.signal),
+                  runTradingEngine(userIdStr, "ENGINE_5", userExchange, CONFIG.ENGINE_FIVE, 0.10, regimeState, abortController.signal),
+                ]);
               } catch (userEngineErr: any) {
-                console.error(`❌ Engine failure for user ${userIdStr}:`, userEngineErr.message);
-                activeUserWorkers.delete(userIdStr);
+                if (!abortController.signal.aborted) {
+                  console.error(`❌ Engine failure for user ${userIdStr}:`, userEngineErr.message);
+                }
+              } finally {
+                if (activeUserWorkers.get(userIdStr) === abortController) {
+                  activeUserWorkers.delete(userIdStr);
+                }
               }
             })();
           }
         }
       }
 
-      // 2. Shut down workers for users who turned their bot OFF
       for (const [userIdStr, controller] of activeUserWorkers.entries()) {
         if (!activeUserIds.has(userIdStr)) {
           console.log(`🛑 [Multi-User Engine] User ${userIdStr} turned off their bot. Stopping worker...`);
+          controller.abort();
           activeUserWorkers.delete(userIdStr);
         }
       }
-
     } catch (pollErr: any) {
       console.error(`❌ User discovery loop error:`, pollErr.message);
     }
 
-    // Check every 1 minute for toggle updates
     await new Promise(resolve => setTimeout(resolve, 60 * 1000));
   }
-} // <-- Closing bracket for startMultiUserTradingSystem function
+}
 
 // Start the multi-user ecosystem daemon
 startMultiUserTradingSystem();

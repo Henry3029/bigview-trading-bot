@@ -7,8 +7,8 @@ export interface ExtendedPositionState extends PositionState {
   hasTakenPartialProfit?: boolean;
   highestPriceSinceEntry?: number;
   lastExitReason?: string;
-  tierTargetLocked?: boolean; 
-  lockedProfitPct?: number; 
+  tierTargetLocked?: boolean;
+  lockedProfitPct?: number;
 }
 
 function formatDuration(ms: number): string {
@@ -20,10 +20,15 @@ function formatDuration(ms: number): string {
   return hours > 0 ? `${hours}h ${minutes}m ${seconds}s` : `${minutes}m ${seconds}s`;
 }
 
-function emitEngineLog(io: any, engineName: string, type: 'BUY' | 'SELL' | 'TAKE_PROFIT' | 'STOP_LOSS' | 'INFO', message: string) {
+function emitEngineLog(
+  io: any,
+  engineName: string,
+  type: 'BUY' | 'SELL' | 'TAKE_PROFIT' | 'STOP_LOSS' | 'INFO',
+  message: string
+) {
   if (!io) return;
   io.emit('engine_log', {
-    id: Date.now().toString(),
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     engine: engineName,
     type,
     message,
@@ -55,11 +60,11 @@ export async function processActivePosition(
   io?: any,
   engineName?: string
 ): Promise<ExtendedPositionState> {
-  const { 
-    activeAsset, 
-    stopLossPrice, 
-    tradeAmountUnits, 
-    entryTime, 
+  const {
+    activeAsset,
+    stopLossPrice,
+    tradeAmountUnits,
+    entryTime,
     entryPrice,
     hasTakenPartialProfit = false,
     highestPriceSinceEntry = 0,
@@ -84,11 +89,9 @@ export async function processActivePosition(
   let updatedTierTargetLocked = tierTargetLocked;
   let updatedLockedProfitPct = lockedProfitPct;
 
-  // -------------------------------------------------------------
   // 1. HARD CUT / HARD STOP LOSS CHECK (-1.00% Cut)
-  // -------------------------------------------------------------
   if (priceChangePct <= -1.00) {
-    const slReason = engineName === 'ENGINE_1' ? "ENGINE_1_MINUS_1_PCT_CUT" : "HARD_STOP_LOSS_HIT";
+    const slReason = engineName === 'ENGINE_1' ? 'ENGINE_1_MINUS_1_PCT_CUT' : 'HARD_STOP_LOSS_HIT';
     const exitMsg = `🚨 [HARD STOP LOSS] ${cleanAsset} hit hard stop (-1.00% / $${currentPrice}). Executing immediate exit!`;
     console.log(`\n🛑 ${exitMsg}`);
     emitEngineLog(io, cleanAsset, 'STOP_LOSS', exitMsg);
@@ -101,21 +104,19 @@ export async function processActivePosition(
     return resetState;
   }
 
-  // -------------------------------------------------------------
   // 2. DYNAMIC STEP-UP PROFIT LOCKS (Scaling from +0.50%)
-  // -------------------------------------------------------------
   if (!hasTakenPartialProfit && peakPriceChangePct >= 0.50) {
     const stepCount = Math.floor((peakPriceChangePct - 0.50) / 0.20);
-    const targetLockPct = 0.30 + (stepCount * 0.20);
+    const targetLockPct = 0.30 + stepCount * 0.20;
 
     if (targetLockPct > updatedLockedProfitPct) {
       const calculatedSL = entryPrice * (1 + targetLockPct / 100);
-      
+
       if (calculatedSL > updatedStopLoss && currentPrice > calculatedSL) {
         updatedStopLoss = calculatedSL;
         updatedLockedProfitPct = targetLockPct;
         updatedTierTargetLocked = true;
-        
+
         const lockMsg = `Peak hit +${peakPriceChangePct.toFixed(2)}%! Lock level adjusted: SL moved to +${targetLockPct.toFixed(2)}% ($${calculatedSL.toFixed(4)}).`;
         console.log(`\n🔒 [STEP-UP LOCK] ${lockMsg}`);
         emitEngineLog(io, cleanAsset, 'TAKE_PROFIT', lockMsg);
@@ -123,20 +124,86 @@ export async function processActivePosition(
     }
   }
 
-  // -------------------------------------------------------------
   // 3. PARTIAL TAKE PROFIT (+2.00% Move -> Sell 50% & Enable Trailing)
-  // -------------------------------------------------------------
   const partialTpPrice = entryPrice * 1.0200;
 
   if (!hasTakenPartialProfit && currentPrice >= partialTpPrice) {
-    const halfUnits = tradeAmountUnits / 2;
-    const tpMsg = `Partial TP (+2.00% Gain) Hit! Executing 50% sale of ${cleanAsset} at $${currentPrice}. Moving SL to breakeven.`;
-    console.log(`\n🎯 [PARTIAL TP HIT] ${tpMsg}`);
-    emitEngineLog(io, cleanAsset, 'TAKE_PROFIT', tpMsg);
+    const rawHalfUnits = tradeAmountUnits / 2;
+    const halfUnits =
+      exchange?.amountToPrecision && !CONFIG.DRY_RUN
+        ? parseFloat(exchange.amountToPrecision(activeAsset, rawHalfUnits))
+        : rawHalfUnits;
 
-    const soldSuccessfully = await executeSell(exchange, activeAsset, halfUnits, currentPrice, "PARTIAL_TP_50_PERCENT");
-    
-    if (soldSuccessfully) {
+    if (halfUnits > 0 && halfUnits < tradeAmountUnits) {
+      const tpMsg = `Partial TP (+2.00% Gain) Hit! Executing 50% sale of ${cleanAsset} at $${currentPrice}. Moving SL to breakeven.`;
+      console.log(`\n🎯 [PARTIAL TP HIT] ${tpMsg}`);
+      emitEngineLog(io, cleanAsset, 'TAKE_PROFIT', tpMsg);
+
+      const soldSuccessfully = await executeSell(exchange, activeAsset, halfUnits, currentPrice, 'PARTIAL_TP_50_PERCENT');
+
+      if (soldSuccessfully) {
+        const remainingUnits = parseFloat((tradeAmountUnits - halfUnits).toFixed(8));
+        const nextStopLoss = Math.max(updatedStopLoss, entryPrice);
+
+        if (priceChangePct > 0) {
+          try {
+            await processTradeProfitDistribution({
+              engineName: cleanAsset,
+              asset: activeAsset,
+              entryPrice,
+              exitPrice: currentPrice,
+              pnlPercentage: priceChangePct,
+              platformFeeRate: 0.20
+            } as TradeExitResult);
+          } catch (distError: any) {
+            console.error(`⚠️ Profit distribution failed: ${distError.message}`);
+          }
+        }
+
+        return {
+          ...position,
+          tradeAmountUnits: remainingUnits,
+          stopLossPrice: nextStopLoss,
+          hasTakenPartialProfit: true,
+          highestPriceSinceEntry: currentHighestPrice,
+          tierTargetLocked: updatedTierTargetLocked,
+          lockedProfitPct: updatedLockedProfitPct,
+          lastExitReason: 'PARTIAL_TP_50_PERCENT'
+        };
+      }
+    }
+  }
+
+  // 4. DYNAMIC TRAILING STOP ADJUSTMENT (After Partial TP)
+  if (hasTakenPartialProfit) {
+    const TRAILING_DISTANCE_PCT = 0.0050; // 0.50% trailing distance
+    const calculatedTrailingStop = currentHighestPrice * (1 - TRAILING_DISTANCE_PCT);
+
+    if (calculatedTrailingStop > updatedStopLoss) {
+      updatedStopLoss = calculatedTrailingStop;
+      const trailMsg = `Trailing stop updated to $${updatedStopLoss.toFixed(4)} following peak of $${currentHighestPrice.toFixed(4)}.`;
+      console.log(`📈 [TRAILING STOP UPDATED] ${trailMsg}`);
+      emitEngineLog(io, cleanAsset, 'INFO', trailMsg);
+    }
+  }
+
+  // 5. TRAILING / STEP-UP LOCKED PROFIT EXIT EXECUTION
+  if (updatedStopLoss > 0 && currentPrice <= updatedStopLoss) {
+    let slReason = 'TRAILING_STOP_HIT';
+    const exitType: 'STOP_LOSS' | 'TAKE_PROFIT' = priceChangePct >= 0 ? 'TAKE_PROFIT' : 'STOP_LOSS';
+
+    if (updatedTierTargetLocked) {
+      slReason = `STEP_UP_LOCKED_PROFIT_HIT_${updatedLockedProfitPct.toFixed(2).replace('.', '_')}_PCT`;
+    }
+
+    const exitMsg = `Closing position on ${cleanAsset} via ${slReason} at $${currentPrice}.`;
+    console.log(`\n🛑 [POSITION EXIT] ${exitMsg}`);
+    emitEngineLog(io, cleanAsset, exitType, exitMsg);
+
+    const soldSuccessfully = await executeSell(exchange, activeAsset, tradeAmountUnits, currentPrice, slReason);
+    if (!soldSuccessfully) return position;
+
+    if (priceChangePct > 0) {
       try {
         await processTradeProfitDistribution({
           engineName: cleanAsset,
@@ -149,63 +216,6 @@ export async function processActivePosition(
       } catch (distError: any) {
         console.error(`⚠️ Profit distribution failed: ${distError.message}`);
       }
-
-      return {
-        ...position,
-        tradeAmountUnits: tradeAmountUnits - halfUnits,
-        stopLossPrice: entryPrice,
-        hasTakenPartialProfit: true,
-        highestPriceSinceEntry: currentPrice,
-        lastExitReason: "PARTIAL_TP_50_PERCENT"
-      };
-    }
-  }
-
-  // -------------------------------------------------------------
-  // 4. DYNAMIC TRAILING STOP ADJUSTMENT (After Partial TP)
-  // -------------------------------------------------------------
-  if (hasTakenPartialProfit) {
-    const TRAILING_DISTANCE_PCT = 0.0050; // 0.50% Trailing Distance
-    const calculatedTrailingStop = currentHighestPrice * (1 - TRAILING_DISTANCE_PCT);
-
-    if (calculatedTrailingStop > updatedStopLoss) {
-      updatedStopLoss = calculatedTrailingStop;
-      const trailMsg = `Trailing stop updated to $${updatedStopLoss.toFixed(4)} following peak of $${currentHighestPrice.toFixed(4)}.`;
-      console.log(`📈 [TRAILING STOP UPDATED] ${trailMsg}`);
-      emitEngineLog(io, cleanAsset, 'INFO', trailMsg);
-    }
-  }
-
-  // -------------------------------------------------------------
-  // 5. TRAILING / STEP-UP LOCKED PROFIT EXIT EXECUTION
-  // -------------------------------------------------------------
-  if (currentPrice <= updatedStopLoss) {
-    let slReason = "TRAILING_STOP_HIT";
-    let exitType: 'STOP_LOSS' | 'TAKE_PROFIT' = 'TAKE_PROFIT';
-
-    if (updatedTierTargetLocked) {
-      slReason = `STEP_UP_LOCKED_PROFIT_HIT_${updatedLockedProfitPct.toFixed(2).replace('.', '_')}_PCT`;
-    }
-
-    const exitMsg = `Closing position on ${cleanAsset} via ${slReason} at $${currentPrice}.`;
-    console.log(`\n🛑 [POSITION EXIT] ${exitMsg}`);
-    emitEngineLog(io, cleanAsset, exitType, exitMsg);
-
-    const soldSuccessfully = await executeSell(exchange, activeAsset, tradeAmountUnits, currentPrice, slReason);
-    
-    if (!soldSuccessfully) return position;
-    
-    try {
-      await processTradeProfitDistribution({
-        engineName: cleanAsset,
-        asset: activeAsset,
-        entryPrice,
-        exitPrice: currentPrice,
-        pnlPercentage: priceChangePct,
-        platformFeeRate: 0.20
-      } as TradeExitResult);
-    } catch (distError: any) {
-      console.error(`⚠️ Profit distribution failed: ${distError.message}`);
     }
 
     const resetState = createInitialPositionState();
@@ -264,21 +274,28 @@ export async function executeSell(
 
     const market = exchange.market(asset);
     const precisionString = exchange.amountToPrecision(asset, rawUnits);
-    let validUnits = parseFloat(precisionString);
+    const validUnits = parseFloat(precisionString);
     const minAmount = market.limits?.amount?.min || 0;
 
-    if (validUnits < minAmount) {
-      console.warn(`⚠️ [QUANTITY ADJUSTMENT] Units (${validUnits}) below WEEX min (${minAmount}). Adjusting.`);
-      validUnits = minAmount;
+    if (!validUnits || validUnits <= 0 || (minAmount > 0 && validUnits < minAmount)) {
+      console.warn(
+        `⚠️ [QUANTITY CHECK] Sell amount (${validUnits}) for ${asset} is below minimum (${minAmount}). Skipping order.`
+      );
+      return false;
     }
 
     console.log(`📡 [SENDING ORDER] Selling ${validUnits} units of ${asset} (Requested: ${rawUnits})`);
 
-    await exchange.createMarketSellOrder(asset, validUnits, {
-      reduceOnly: true,
-      positionSide: 'LONG',
-      posSide: 'long'
-    });
+    try {
+      await exchange.createMarketSellOrder(asset, validUnits, {
+        reduceOnly: true,
+        positionSide: 'LONG'
+      });
+    } catch (_hedgeModeErr: any) {
+      await exchange.createMarketSellOrder(asset, validUnits, {
+        reduceOnly: true
+      });
+    }
 
     console.log(`✅ [LIVE SELL SUCCESS] Executed ${validUnits} units on ${asset}. Exit Reason: ${reason}`);
     logAIDecision(
@@ -287,7 +304,6 @@ export async function executeSell(
       createExecutionRecord(mode, asset, 'SELL', executionPrice, 'FILLED')
     );
     return true;
-
   } catch (exitError: any) {
     console.error(`❌ Critical: Failed to execute sell order on ${asset}: ${exitError.message}`);
     logAIDecision(
